@@ -1,0 +1,186 @@
+name: iOS CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-simulator:
+    # Apps built with Xcode 26's SDK get locked into a small fixed-size
+    # "compatibility mode" window on a device running iOS 27+ (confirmed by
+    # an Apple DTS engineer on the developer forums — it's purely tied to
+    # the SDK the app was built with, no Info.plist key controls it).
+    # macos-15 only ships Xcode 26.3, so it can never build past that.
+    runs-on: xcode-27
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Select the newest available Xcode
+        run: |
+          NEWEST=$(ls -d /Applications/Xcode_*.app 2>/dev/null | sort -V | tail -n1)
+          if [ -z "$NEWEST" ]; then NEWEST=/Applications/Xcode.app; fi
+          sudo xcode-select -s "$NEWEST/Contents/Developer"
+          xcodebuild -version
+
+      - name: Install XcodeGen
+        run: brew install xcodegen
+
+      - name: Generate Xcode project
+        run: xcodegen generate
+
+      - name: Pick a simulator device
+        run: |
+          DEVICE_NAME=$(xcrun simctl list devices available | grep -m1 -oE "^\s*iPhone [^(]+" | sed -e 's/^ *//' -e 's/ *$//')
+          DEVICE_ID=$(xcrun simctl list devices available | grep -m1 "$DEVICE_NAME (" | grep -oE '[0-9A-F-]{36}')
+          echo "Using simulator: $DEVICE_NAME ($DEVICE_ID)"
+          echo "DEVICE_NAME=$DEVICE_NAME" >> "$GITHUB_ENV"
+          echo "DEVICE_ID=$DEVICE_ID" >> "$GITHUB_ENV"
+
+      - name: Boot the simulator
+        run: |
+          xcrun simctl boot "$DEVICE_ID"
+          xcrun simctl bootstatus "$DEVICE_ID" -b
+
+      - name: Build for iOS Simulator
+        run: |
+          xcodebuild \
+            -project Mochi.xcodeproj \
+            -scheme Mochi \
+            -destination "platform=iOS Simulator,name=$DEVICE_NAME" \
+            -derivedDataPath DerivedData \
+            -skipPackagePluginValidation \
+            -skipMacroValidation \
+            CODE_SIGNING_ALLOWED=NO \
+            build
+
+      - name: Install and launch the app
+        run: |
+          APP_PATH=$(find DerivedData -name "Mochi.app" -path "*iphonesimulator*" | head -n1)
+          echo "Installing $APP_PATH"
+          xcrun simctl install "$DEVICE_ID" "$APP_PATH"
+          xcrun simctl launch "$DEVICE_ID" com.gavin.mochi
+          sleep 10
+
+      - name: Screenshot the running app
+        run: |
+          mkdir -p screenshots
+          xcrun simctl io "$DEVICE_ID" screenshot screenshots/app-launch.png
+
+      - name: Upload screenshot
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: app-screenshot
+          path: screenshots/
+          if-no-files-found: ignore
+
+  # Builds a real, installable, UNSIGNED .ipa for a physical iPhone. AltStore
+  # does its own signing with a free personal Apple ID at install time, so
+  # the .ipa doesn't need a certificate or Apple Developer account. On every
+  # push to main, publishes the .ipa plus an AltStore "source" JSON to a
+  # rolling "latest" GitHub Release, so AltStore on your phone can see new
+  # builds as they land.
+  build-device-ipa:
+    runs-on: xcode-27
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Select the newest available Xcode
+        run: |
+          NEWEST=$(ls -d /Applications/Xcode_*.app 2>/dev/null | sort -V | tail -n1)
+          if [ -z "$NEWEST" ]; then NEWEST=/Applications/Xcode.app; fi
+          sudo xcode-select -s "$NEWEST/Contents/Developer"
+          xcodebuild -version
+
+      - name: Install XcodeGen
+        run: brew install xcodegen
+
+      - name: Generate Xcode project
+        run: xcodegen generate
+
+      - name: Build unsigned app for a real iPhone
+        run: |
+          xcodebuild \
+            -project Mochi.xcodeproj \
+            -scheme Mochi \
+            -configuration Release \
+            -destination "generic/platform=iOS" \
+            -derivedDataPath DerivedData \
+            -skipPackagePluginValidation \
+            -skipMacroValidation \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            MARKETING_VERSION="${GITHUB_SHA::7}" \
+            CURRENT_PROJECT_VERSION="${GITHUB_RUN_NUMBER}" \
+            build
+
+      - name: Stamp the build with a version matching the AltStore feed
+        run: |
+          APP_PATH=$(find DerivedData -name "Mochi.app" -path "*iphoneos*" | head -n1)
+          /usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString ${GITHUB_SHA::7}" "$APP_PATH/Info.plist"
+          /usr/libexec/PlistBuddy -c "Set :CFBundleVersion ${GITHUB_RUN_NUMBER}" "$APP_PATH/Info.plist"
+          echo "Stamped version:"
+          /usr/libexec/PlistBuddy -c "Print :CFBundleShortVersionString" "$APP_PATH/Info.plist"
+
+      - name: Package the .app into an .ipa
+        run: |
+          APP_PATH=$(find DerivedData -name "Mochi.app" -path "*iphoneos*" | head -n1)
+          echo "Packaging $APP_PATH"
+          mkdir -p Payload
+          cp -R "$APP_PATH" Payload/
+          zip -r -q Mochi.ipa Payload
+          echo "IPA_SIZE=$(stat -f%z Mochi.ipa)" >> "$GITHUB_ENV"
+
+      - name: Upload .ipa as a build artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: Mochi-ipa
+          path: Mochi.ipa
+
+      - name: Write the AltStore source feed
+        if: github.ref == 'refs/heads/main' && github.event_name == 'push'
+        run: |
+          cat > altstore-source.json <<EOF
+          {
+            "name": "Mochi",
+            "identifier": "com.gavin.mochi.altstore-source",
+            "apps": [
+              {
+                "name": "Mochi",
+                "bundleIdentifier": "com.gavin.mochi",
+                "developerName": "TechKnowlegist",
+                "version": "${GITHUB_SHA::7}",
+                "versionDate": "$(date -u +%Y-%m-%dT%H:%M:%SZ)",
+                "versionDescription": "Automatic build from commit ${GITHUB_SHA::7}.",
+                "downloadURL": "https://github.com/${GITHUB_REPOSITORY}/releases/download/latest/Mochi.ipa",
+                "localizedDescription": "A Liquid Glass virtual pet. Feed him, let him sleep, pet him, and see what he brings back from his dreams.",
+                "iconURL": "https://raw.githubusercontent.com/${GITHUB_REPOSITORY}/main/icon.png",
+                "size": ${IPA_SIZE}
+              }
+            ]
+          }
+          EOF
+
+      - name: Publish to the rolling "latest" release
+        if: github.ref == 'refs/heads/main' && github.event_name == 'push'
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: latest
+          name: Latest build
+          body: >
+            Automatically rebuilt from the latest commit on main. This is an
+            unsigned .ipa — install or update it through AltStore using the
+            source feed URL, not by downloading it directly.
+          make_latest: true
+          files: |
+            Mochi.ipa
+            altstore-source.json
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

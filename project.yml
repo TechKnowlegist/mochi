@@ -1,0 +1,34 @@
+name: Mochi
+options:
+  deploymentTarget:
+    iOS: "26.0"
+  createIntermediateGroups: true
+settings:
+  base:
+    SWIFT_VERSION: "5.0"
+    CODE_SIGN_STYLE: Automatic
+    TARGETED_DEVICE_FAMILY: "1"
+targets:
+  Mochi:
+    type: application
+    platform: iOS
+    deploymentTarget: "26.0"
+    sources:
+      - path: Sources
+        excludes:
+          - Info.plist
+    info:
+      path: Sources/Info.plist
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.gavin.mochi
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+schemes:
+  Mochi:
+    build:
+      targets:
+        Mochi: all
+    run:
+      config: Debug
+    archive:
+      config: Release
