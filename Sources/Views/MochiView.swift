@@ -16,15 +16,27 @@ struct MochiView: View {
     @State private var bodyBounce: CGFloat = 0
     @State private var eyeLookOffset: CGSize = .zero
     @State private var isPeeking = false
+    @State private var breathingScale: CGFloat = 1.0
 
     private let bodySize: CGFloat = 180
 
     var body: some View {
         ZStack {
             body(for: state.mood)
+            if let hat = state.equippedHat {
+                Text(hat.emoji)
+                    .font(.system(size: bodySize * 0.32))
+                    .offset(y: -bodySize * 0.46)
+            }
+            if state.isAsleep {
+                Text("Zzz")
+                    .font(.headline.bold())
+                    .foregroundStyle(.secondary)
+                    .offset(x: bodySize * 0.4, y: -bodySize * 0.5)
+            }
         }
         .offset(x: dragOffset.width, y: dragOffset.height + bodyBounce + (isPeeking ? bodySize * 0.55 : 0))
-        .scaleEffect(x: bodyScaleX * pinchScale, y: bodyScaleY * pinchScale)
+        .scaleEffect(x: bodyScaleX * pinchScale * (state.isAsleep ? breathingScale : 1), y: (state.isAsleep ? 0.75 * breathingScale : bodyScaleY * pinchScale))
         .rotationEffect(bodyRotation)
         .gesture(dragGesture)
         .simultaneousGesture(magnificationGesture)
@@ -32,6 +44,22 @@ struct MochiView: View {
         .onChange(of: state.idleActionID) { _, _ in
             if let action = state.currentIdleAction {
                 perform(action)
+            }
+        }
+        .onChange(of: state.specialReactionID) { _, _ in
+            if let reaction = state.lastSpecialReaction {
+                perform(special: reaction)
+            }
+        }
+        .onChange(of: state.playRequestID) { _, _ in performPlay() }
+        .onChange(of: state.hugRequestID) { _, _ in performHug() }
+        .onChange(of: state.isAsleep) { _, asleep in
+            if asleep {
+                withAnimation(.easeInOut(duration: 1.6).repeatForever(autoreverses: true)) {
+                    breathingScale = 1.04
+                }
+            } else {
+                withAnimation(.easeOut(duration: 0.3)) { breathingScale = 1.0 }
             }
         }
         .animation(.spring(response: 0.4, dampingFraction: 0.6), value: dragOffset)
@@ -43,7 +71,7 @@ struct MochiView: View {
     private func body(for mood: MochiMood) -> some View {
         ZStack {
             Circle()
-                .fill(AccentColors.nlGreenSkyGradient)
+                .fill(gradient(for: mood))
                 .opacity(0.55)
                 .overlay(Circle().fill(.ultraThinMaterial))
                 .overlay(
@@ -55,9 +83,38 @@ struct MochiView: View {
                 )
                 .overlay(Circle().strokeBorder(Color.white.opacity(0.35), lineWidth: 1))
                 .frame(width: bodySize, height: bodySize)
+                .animation(.easeInOut(duration: 0.6), value: moodKey(mood))
 
             eyes
         }
+    }
+
+    // A stable, Equatable-ish key so SwiftUI can animate the gradient
+    // transition instead of snapping instantly between moods.
+    private func moodKey(_ mood: MochiMood) -> Int {
+        switch mood {
+        case .happy: return 0
+        case .hungry: return 1
+        case .sleepy: return 2
+        case .excited: return 3
+        case .sad: return 4
+        case .neutral: return 5
+        }
+    }
+
+    // Mood-tinted glass — the translucent fill actually shifts color with
+    // how he's feeling, instead of staying one fixed brand gradient.
+    private func gradient(for mood: MochiMood) -> LinearGradient {
+        let colors: [Color]
+        switch mood {
+        case .happy: colors = [AccentColors.nlGreen, AccentColors.nlSky]
+        case .hungry: colors = [.orange, .yellow]
+        case .sleepy: colors = [AccentColors.nlPurple, .indigo]
+        case .excited: colors = [.pink, AccentColors.nlSky]
+        case .sad: colors = [.gray, .blue.opacity(0.6)]
+        case .neutral: colors = [AccentColors.nlGreen, AccentColors.nlSky]
+        }
+        return LinearGradient(colors: colors, startPoint: .topLeading, endPoint: .bottomTrailing)
     }
 
     private var eyes: some View {
@@ -71,7 +128,10 @@ struct MochiView: View {
     private var eye: some View {
         Capsule()
             .fill(Color.black.opacity(0.75))
-            .frame(width: bodySize * 0.1, height: state.isBlinking ? bodySize * 0.02 : bodySize * 0.14)
+            .frame(
+                width: bodySize * 0.1,
+                height: (state.isBlinking || state.isAsleep) ? bodySize * 0.02 : bodySize * 0.14
+            )
             .offset(eyeLookOffset)
             .animation(.easeInOut(duration: 0.1), value: state.isBlinking)
     }
@@ -112,6 +172,10 @@ struct MochiView: View {
     }
 
     private func handleTap() {
+        if state.isAsleep {
+            state.wakeUpNow()
+            return
+        }
         state.registerPet()
         haptics.playPet() // deliberately silent — see HapticsConductor.playPet()
         withAnimation(.spring(response: 0.25, dampingFraction: 0.4)) {
@@ -122,6 +186,35 @@ struct MochiView: View {
             withAnimation(.spring(response: 0.35, dampingFraction: 0.5)) {
                 bodyScaleX = 1
                 bodyScaleY = 1
+            }
+        }
+    }
+
+    // MARK: - Special (rare) reactions
+
+    private func perform(special reaction: MochiState.SpecialReaction) {
+        switch reaction {
+        case .rapidPetGiggle:
+            sound.playExcitedChirp()
+            haptics.playExcited()
+            withAnimation(.easeInOut(duration: 0.08).repeatCount(6, autoreverses: true)) {
+                bodyRotation = .degrees(8)
+            }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) {
+                withAnimation(.easeOut(duration: 0.15)) { bodyRotation = .zero }
+            }
+
+        case .midnightOwl:
+            sound.playDreamChime()
+            withAnimation(.spring(response: 0.3, dampingFraction: 0.5)) {
+                bodyScaleX = 1.12
+                bodyScaleY = 1.12
+            }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) {
+                withAnimation(.spring(response: 0.4, dampingFraction: 0.5)) {
+                    bodyScaleX = 1
+                    bodyScaleY = 1
+                }
             }
         }
     }
@@ -225,6 +318,36 @@ struct MochiView: View {
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.9) {
                 sound.playHappyBloop()
                 withAnimation(.spring(response: 0.4, dampingFraction: 0.55)) { isPeeking = false }
+            }
+        }
+    }
+
+    private func performPlay() {
+        sound.playExcitedChirp()
+        haptics.playExcited()
+        withAnimation(.interpolatingSpring(stiffness: 250, damping: 6)) { bodyBounce = -bodySize * 0.2 }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) {
+            withAnimation(.interpolatingSpring(stiffness: 250, damping: 6)) { bodyBounce = 0 }
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) {
+            withAnimation(.interpolatingSpring(stiffness: 250, damping: 6)) { bodyBounce = -bodySize * 0.12 }
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.45) {
+            withAnimation(.interpolatingSpring(stiffness: 250, damping: 6)) { bodyBounce = 0 }
+        }
+    }
+
+    private func performHug() {
+        sound.playHappyBloop()
+        haptics.playHappy()
+        withAnimation(.spring(response: 0.25, dampingFraction: 0.45)) {
+            bodyScaleX = 1.15
+            bodyScaleY = 1.15
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) {
+            withAnimation(.spring(response: 0.35, dampingFraction: 0.5)) {
+                bodyScaleX = 1
+                bodyScaleY = 1
             }
         }
     }
